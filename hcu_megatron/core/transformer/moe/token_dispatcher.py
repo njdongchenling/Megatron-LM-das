@@ -3,6 +3,8 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # Some of this code was adopted from https://github.com/AMD-AGI/Primus
 
+import contextlib
+import os
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field
@@ -18,6 +20,7 @@ except ImportError:
 
 from megatron.core.config import is_experimental_enabled
 from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
     get_align_size_for_quantization,
@@ -30,10 +33,12 @@ from megatron.core.transformer.moe.token_dispatcher import (
 )
 from megatron.core.transformer.moe.token_dispatcher import _DeepepManager as MegatronCoreDeepepManager
 from megatron.core.transformer.moe.token_dispatcher import _NCCLEPManager
+from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher as MegatronCoreMoEAlltoAllTokenDispatcher
 from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher as MegatronCoreMoEFlexTokenDispatcher
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 from hcu_megatron.core.transformer.moe.fused_a2a import fused_dispatch
+from hcu_megatron.core.transformer.moe.moe_utils import maybe_move_tensor_to_cpu
 from hcu_megatron.training import get_args
 
 
@@ -882,3 +887,206 @@ class MoEDeepEPExpertDispatcher(MoEElasticExpertDispatcher):
             flat = chunks.reshape(-1)[:preprocessed['weight_numel']]
             weights.append(flat.reshape(preprocessed['weight_shape']) if flat.numel() else flat)
         return weights
+
+
+class MoEAlltoAllTokenDispatcher(MegatronCoreMoEAlltoAllTokenDispatcher):
+    """
+    AlltoAll-based token dispatcher.
+
+    The workflow of AlltoAll token dispatcher is as follows:
+    (1) preprocess: calculate necessary metadata for communication and permute
+    (2) dispatch process: permute tokens
+    (3) token dispatch: A2A(EP)
+    (4) dispatch postprocess: AG(TP)->sort_chunk(if num_local_experts>1)
+    (5) combine preprocess: sort_chunk(if num_local_experts>1)->RS(TP)
+    (6) token combine: A2A(EP)
+    (7) combine postprocess: unpermute tokens
+    """
+
+    # Whether the DtoH stream can be used, decided from the number of hardware queues that
+    # HIP exposes per device (`GPU_MAX_HW_QUEUES`). See `_use_dtoh_side_stream`.
+    _dtoh_side_stream_enabled = None
+
+    @classmethod
+    def _use_dtoh_side_stream(cls) -> bool:
+        """Whether the dedicated DtoH stream can safely be used on this device.
+
+        HIP maps every stream onto one of `GPU_MAX_HW_QUEUES` hardware queues (4 by default).
+        When there are more streams than hardware queues, several streams share a single queue
+        and are executed strictly in submission order. The barrier that
+        `wait_stream(current_stream)` inserts into the DtoH stream can then end up waiting on
+        work of the compute stream that is queued *behind* it in the same hardware queue - a
+        wait the queue can never reach, so the queue (and with it the EP all-to-all that peers
+        are waiting for) stalls forever. With enough hardware queues, every stream owns a queue
+        and the cross-stream barrier resolves normally.
+        """
+        if cls._dtoh_side_stream_enabled is None:
+            try:
+                num_hw_queues = int(os.environ.get("GPU_MAX_HW_QUEUES", "4"))
+            except ValueError:
+                num_hw_queues = 4
+            cls._dtoh_side_stream_enabled = num_hw_queues > 4
+        return cls._dtoh_side_stream_enabled
+
+    def __init__(
+        self,
+        num_local_experts: int,
+        local_expert_indices: List[int],
+        config: TransformerConfig,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+    ) -> None:
+        """
+        Initialize the AlltoAll token dispatcher.
+
+        Args:
+            num_local_experts (int): Number of local experts on the current device.
+            local_expert_indices (List[int]): Indices of local experts on the current device.
+            config (TransformerConfig): Configuration for the transformer model.
+            pg_collection (ProcessGroupCollection, optional): Process groups for MoE operations.
+        """
+        super(MegatronCoreMoEAlltoAllTokenDispatcher, self).__init__(config=config, pg_collection=pg_collection)
+        self.num_local_experts = num_local_experts
+        assert config.num_moe_experts is not None
+        self.num_experts = config.num_moe_experts
+        assert self.num_local_experts > 0, "Expected at least one expert"
+        self.local_expert_indices = local_expert_indices
+        assert (
+            len(self.local_expert_indices) == self.num_local_experts
+        ), "Invalid local expert indices"
+        for i in range(len(self.local_expert_indices) - 1):
+            assert (
+                self.local_expert_indices[i] == self.local_expert_indices[i + 1] - 1
+            ), "local_expert_indices must be continuous"
+
+        # [ep_size]. Represents the number of tokens sent by the current rank to other
+        # EP ranks.
+        self.input_splits = None
+        # [ep_size]. Represents the number of tokens received by the current rank from
+        # other EP ranks.
+        self.output_splits = None
+        # [tp_size]. Represents the number of tokens received by the current rank from
+        # other TP ranks.
+        self.output_splits_tp = None
+        self.permute_idx_device = torch.device("cuda") if self.config.moe_permute_fusion else "cpu"
+        input_chunk_idxs = torch.arange(
+            self.num_experts * self.tp_size, device=self.permute_idx_device
+        )
+        # [num_local_experts, tp_size * ep_size]. Sort the input chunks by local experts.
+        self.sort_input_by_local_experts = input_chunk_idxs.reshape(
+            -1, self.num_local_experts
+        ).T.ravel()
+        # [tp_size * ep_size, num_local_experts]. Restore the output chunks by local experts.
+        self.restore_output_by_local_experts = input_chunk_idxs.reshape(
+            self.num_local_experts, -1
+        ).T.ravel()
+
+        # Token drop and padding.
+        # Drop and pad the input to capacity.
+        self.drop_and_pad = self.config.moe_pad_expert_input_to_capacity
+        if self.drop_and_pad:
+            assert self.config.moe_expert_capacity_factor is not None
+            self.moe_expert_capacity_factor = self.config.moe_expert_capacity_factor
+        self.capacity = None
+
+        # A cuda stream synchronization is needed in during token permutation in some cases,
+        # because there are several non-blocking DtoH data transfers called at
+        # `self.cuda_dtoh_point`. The synchronization happens at `self.cuda_sync_point`, which is
+        # decided based on the MoE and parallel settings. Valid points are "before_permutation_1",
+        # "before_ep_alltoall", "before_permutation_2", "before_finish", and "no_sync".
+        self.cuda_sync_point = "no_sync"
+        self.cuda_sync_point_priority = {
+            "before_permutation_1": 0,
+            "before_ep_alltoall": 1,
+            "before_permutation_2": 2,
+            "before_finish": 3,
+            "no_sync": 4,
+        }
+        self.cuda_dtoh_point = "before_permutation_1"
+        if config.cuda_graph_impl != "none" and (
+            CudaGraphModule.moe_preprocess in config.cuda_graph_modules
+            or not self.config.cuda_graph_modules
+        ):
+            self.cuda_dtoh_point = "before_ep_alltoall"
+        if self._use_dtoh_side_stream() and MegatronCoreMoEAlltoAllTokenDispatcher.cuda_dtoh_stream is None:
+            MegatronCoreMoEAlltoAllTokenDispatcher.cuda_dtoh_stream = torch.cuda.Stream()
+
+        # Attributes that need to be captured in cudagraph. These attributes are returned
+        # as cudagraph outputs when the cuda_graph_modules contains moe_preprocess.
+        self.cudagraph_attrs = [
+            'tokens_per_expert',
+            'input_splits',
+            'output_splits',
+            'output_splits_tp',
+            'num_out_tokens',
+            'num_global_tokens_per_local_expert',
+            'reversed_local_input_permutation_mapping',
+            'routing_map',
+            'hidden_shape',
+            'probs',
+        ]
+
+        self.shared_experts = None
+
+    def _maybe_dtoh_and_synchronize(
+        self, point: str, tokens_per_expert: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Move all possible GPU tensors to CPU and make a synchronization at the expected point.
+        """
+        if not self.drop_and_pad:
+            if point == self.cuda_dtoh_point:
+                # Move all possible GPU tensors to CPU at self.cuda_dtoh_point.
+                # The copies are always staged through pinned host buffers, so they are truly
+                # asynchronous DMA copies and never block the host thread. Only use the side
+                # stream when the device has hardware queues to spare, otherwise the
+                # cross-stream barrier can deadlock (see `_use_dtoh_side_stream`).
+                if self._use_dtoh_side_stream():
+                    on_side_stream = torch.cuda.current_stream() != self.cuda_dtoh_stream
+                    if on_side_stream:
+                        self.cuda_dtoh_stream.wait_stream(torch.cuda.current_stream())
+                    stream_ctx = torch.cuda.stream(self.cuda_dtoh_stream)
+                else:
+                    on_side_stream = False
+                    stream_ctx = contextlib.nullcontext()
+                with stream_ctx:
+                    # TODO: use MemcpyBatchAsync instead.
+                    tokens_per_expert = maybe_move_tensor_to_cpu(
+                        tokens_per_expert, record_stream=on_side_stream, pinned=True
+                    )
+                    self.input_splits = maybe_move_tensor_to_cpu(
+                        self.input_splits,
+                        as_numpy=True,
+                        record_stream=on_side_stream,
+                        pinned=True,
+                    )
+                    self.output_splits = maybe_move_tensor_to_cpu(
+                        self.output_splits,
+                        as_numpy=True,
+                        record_stream=on_side_stream,
+                        pinned=True,
+                    )
+                    self.output_splits_tp = maybe_move_tensor_to_cpu(
+                        self.output_splits_tp,
+                        as_numpy=True,
+                        record_stream=on_side_stream,
+                        pinned=True,
+                    )
+                    self.num_out_tokens = maybe_move_tensor_to_cpu(
+                        self.num_out_tokens, record_stream=on_side_stream, pinned=True
+                    )
+                    if self.num_local_experts > 1 and not self.config.moe_permute_fusion:
+                        self.num_global_tokens_per_local_expert = maybe_move_tensor_to_cpu(
+                            self.num_global_tokens_per_local_expert,
+                            record_stream=on_side_stream,
+                            pinned=True,
+                        )
+                if self._use_dtoh_side_stream():
+                    self.d2h_event = self.cuda_dtoh_stream.record_event()
+                else:
+                    self.d2h_event = torch.cuda.current_stream().record_event()
+
+            if point == self.cuda_sync_point:
+                # Synchronize with the DtoH copies at self.cuda_sync_point.
+                self.d2h_event.synchronize()
+
+        return tokens_per_expert

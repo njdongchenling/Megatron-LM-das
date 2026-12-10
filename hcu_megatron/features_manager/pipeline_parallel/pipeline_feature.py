@@ -257,6 +257,7 @@ class PipelineFeature(AbstractFeature):
                 PipelineOffloadManagerDualpipeV,
                 FineGrainedActivationOffloadingInterface,
             )
+            from hcu_megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
             from hcu_megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayoutDualpipeV
 
             if not args.enable_vocab_parallel:
@@ -327,6 +328,9 @@ class PipelineFeature(AbstractFeature):
                                               PipelineParallelLayerLayoutDualpipeV.pretty_repr,
                                               PipelineParallelLayerLayoutDualpipeV.from_str,
                                               PipelineParallelLayerLayoutDualpipeV.get_num_stages_from_str])
+            # fix training hang issue when GPU_MAX_HW_QUEUES <=4
+            patch_manager.register_patch("megatron.core.transformer.moe.token_dispatcher.MoEAlltoAllTokenDispatcher",
+                                        MoEAlltoAllTokenDispatcher)
 
         if args.enable_vocab_parallel:
             from hcu_megatron.core.parallel_state import destroy_model_parallel_wrapper, get_nccl_options
